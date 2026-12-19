@@ -6,10 +6,6 @@ import string
 from collections import Counter
 from typing import List
 
-import evaluate
-import jieba
-from fuzzywuzzy import fuzz
-from rouge import Rouge
 
 
 def normalize_answer(s):
@@ -83,6 +79,7 @@ def retrieval_zh_score(prediction, ground_truth, **kwargs):
 
 
 def code_sim_score(prediction, ground_truth, **kwargs):
+    from fuzzywuzzy import fuzz
     all_lines = prediction.lstrip("\n").split("\n")
     prediction = ""
     for line in all_lines:
@@ -108,6 +105,7 @@ def classification_score(prediction, ground_truth, **kwargs):
 
 
 def rouge_score(prediction, ground_truth, **kwargs):
+    from rouge import Rouge
     rouge = Rouge()
     try:
         scores = rouge.get_scores([prediction], [ground_truth], avg=True)
@@ -117,6 +115,7 @@ def rouge_score(prediction, ground_truth, **kwargs):
 
 
 def rouge_zh_score(prediction, ground_truth, **kwargs):
+    import jieba
     prediction = " ".join(list(jieba.cut(prediction, cut_all=False)))
     ground_truth = " ".join(list(jieba.cut(ground_truth, cut_all=False)))
     score = rouge_score(prediction, ground_truth)
@@ -144,6 +143,7 @@ def qa_f1_score(prediction, ground_truth, **kwargs):
 
 
 def qa_f1_zh_score(prediction, ground_truth, **kwargs):
+    import jieba
     prediction_tokens = list(jieba.cut(prediction, cut_all=False))
     ground_truth_tokens = list(jieba.cut(ground_truth, cut_all=False))
     prediction_tokens = [normalize_zh_answer(token) for token in prediction_tokens]
@@ -216,6 +216,7 @@ def evaluate_match(pred_list, gt_list, truncate_pred=True, logger=None):
 
 
 def evaluate_sim(pred_list, gt_list, truncate_pred=True, truncate_gt=False):
+    import evaluate
     if truncate_pred:
         pred_list_truncated = []
         for pred in pred_list:
@@ -261,4 +262,23 @@ def evaluate_sim(pred_list, gt_list, truncate_pred=True, truncate_gt=False):
         metrics[metric_name] = evs[i]
     # print(",".join([f"{ii * 100:.2f}" for ii in evs]))
 
+    return metrics
+
+
+def get_answer(response):
+    """Remove chat delimiters without stripping characters from the answer itself."""
+    answer = (response or "").strip()
+    for prefix in ("Dialogs:", "[bot]:", "Assistant:", "Review:"):
+        answer = answer.removeprefix(prefix).strip()
+    for marker in ("\n[human]:", "\nQuestion:", "\nQ:"):
+        answer = answer.split(marker, 1)[0]
+    return answer
+
+
+def score_answers(rows, include_similarity=False):
+    predictions = [get_answer(row["response"]) for row in rows]
+    references = [str(row["answer"]) for row in rows]
+    metrics = evaluate_match(predictions, references, truncate_pred=False)
+    if include_similarity:
+        metrics.update(evaluate_sim(predictions, references, truncate_pred=False))
     return metrics
