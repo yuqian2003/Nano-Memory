@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/yuqian2003">Yuqian Wu</a><sup>*</sup>, Wei Chen<sup>*†</sup>, Zhengjun Huang, Junle Chen, Qingxiang Liu, Kai Wang, Xiaofang Zhou, Yuxuan Liang<sup>†</sup><br>
-  <sub>* Equal contribution &nbsp; · &nbsp; † Corresponding authors</sub>
+  <a href="https://github.com/yuqian2003">Yuqian Wu</a>, Wei Chen<sup>†</sup>, Zhengjun Huang, Junle Chen, Qingxiang Liu, Kai Wang, Xiaofang Zhou, Yuxuan Liang<sup>†</sup><br>
+  <sub>† Corresponding authors</sub>
 </p>
 
 <p align="center">
