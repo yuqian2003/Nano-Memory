@@ -1,105 +1,90 @@
-import os
+"""Encode questions, sessions and turns. Retrieval builds this cache on demand."""
+
+import argparse
 import json
+from pathlib import Path
+
 import torch
-import numpy as np
 from tqdm import tqdm
-from transformers import AutoModel, AutoTokenizer
-from torch.utils.data import DataLoader
-from sentence_transformers import SentenceTransformer
+
+ROOT = Path(__file__).resolve().parent
+DATASETS = ("locomo10", "LongMTBench+", "longmemeval_s", "longmemeval_m")
+RETRIEVERS = {
+    "contriever": "facebook/contriever",
+    "mpnet": "sentence-transformers/multi-qa-mpnet-base-cos-v1",
+    "minilm": "sentence-transformers/all-MiniLM-L6-v2",
+}
 
 
-def read_ids2granularity(path):
-    ids2granularity = {}
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            data = json.loads(line.strip())  
-            ids2granularity.update(data)
-    return ids2granularity
-    
-
-class EmbeddingModelContriever():
-
-    def __init__(self):
-        self.model = AutoModel.from_pretrained('facebook/contriever').to(torch.device('cuda', 0))
-        self.tokenizer = AutoTokenizer.from_pretrained('facebook/contriever')
-
-    def get_emb_contriever(self, expansion_ids, expansion):
-        def mean_pooling(token_embeddings, mask):
-            token_embeddings = token_embeddings.masked_fill(~mask[..., None].bool(), 0.)
-            sentence_embeddings = token_embeddings.sum(dim=1) / mask.sum(dim=1)[..., None]
-            return sentence_embeddings
-        
-        with torch.no_grad():
-            all_docs_vectors = []
-            dataloader = DataLoader(expansion, batch_size=64, shuffle=False)
-            for batch in tqdm(dataloader):
-                inputs = self.tokenizer(batch, padding=True, truncation=True, return_tensors='pt')
-                inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
-                outputs = self.model(**inputs)
-                cur_docs_vectors = mean_pooling(outputs[0], inputs['attention_mask']).detach().cpu()
-                all_docs_vectors.append(cur_docs_vectors)
-            all_docs_vectors = torch.concat(all_docs_vectors, axis=0)
-        if expansion_ids:
-            ids2emb = {expansion_ids[i]: all_docs_vectors[i] for i in range(len(expansion_ids))}
-            return ids2emb
-        else:
-            return all_docs_vectors
+def data_path(dataset):
+    path = ROOT / "data" / "process_data" / f"{dataset}.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing. Prepare the input with "
+            f"python data/dataprocess.py --dataset {dataset}"
+        )
+    return path
 
 
-class EmbeddingModelSBERT():
-    def __init__(self, retriever):
-        if retriever == 'mpnet':
-            self.model = SentenceTransformer('sentence-transformers/multi-qa-mpnet-base-cos-v1')
-        elif retriever == 'minilm':
-            self.model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
-            
-    def get_emb_contriever(self, expansion_ids, expansion):
-        all_docs_vectors = self.model.encode(expansion)
-        if expansion_ids:
-            ids2emb = {expansion_ids[i]: all_docs_vectors[i] for i in range(len(expansion_ids))}
-            return ids2emb
-        else:
-            return torch.tensor(all_docs_vectors)
+def cache_path(dataset, retriever):
+    return ROOT / "logs" / "process_embs" / f"{dataset}-{retriever}-emb.pt"
+
+
+def build_encoder(retriever):
+    model_name = RETRIEVERS[retriever]
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if retriever != "contriever":
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(model_name, device=device)
+
+        def encode(texts):
+            return model.encode(texts, convert_to_tensor=True, show_progress_bar=False).cpu()
+
+        return encode
+
+    from transformers import AutoModel, AutoTokenizer
+
+    model = AutoModel.from_pretrained(model_name).to(device).eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+    @torch.no_grad()
+    def encode(texts):
+        vectors = []
+        for i in range(0, len(texts), 64):
+            inputs = tokenizer(texts[i:i + 64], padding=True, truncation=True,
+                               return_tensors="pt").to(device)
+            tokens = model(**inputs).last_hidden_state
+            mask = inputs.attention_mask.unsqueeze(-1)
+            vectors.append(((tokens * mask).sum(dim=1) / mask.sum(dim=1)).cpu())
+        return torch.cat(vectors)
+
+    return encode
 
 
 def emb_rawdata(dataset, retriever):
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    emb_dir = os.path.join(script_dir, 'logs/process_embs')
-    os.makedirs(emb_dir, exist_ok=True)
-    save_path = os.path.join(emb_dir, f'{dataset}-{retriever}-emb.pt')
-    data_path = f'../data/process_data/{dataset}.json'
-    in_data = json.load(open(data_path))
-
-    if retriever == 'contriever':
-        emb_model = EmbeddingModelContriever()
-    else:
-        emb_model = EmbeddingModelSBERT(retriever)
-
-    all_emb = []
-    for conversation in tqdm(in_data):
-        questions = [qa_item["question"] for qa_item in conversation["qa"]]
-        sessions = ['\n'.join(session) for session in conversation["sessions"]]
-        turns = [turn for session in conversation["sessions"] for turn in session]
-        for sessid in conversation["sessions_ids"]:
-            id = sessid if 'longmemeval' in dataset else f"convid-{str(conversation['conversation_id'])}-sessid-{sessid}"
-
-        q_embs = emb_model.get_emb_contriever(None, questions)
-        s_embs = emb_model.get_emb_contriever(None, sessions)
-        t_embs = emb_model.get_emb_contriever(None, turns)
-        
-        embform = {
-            "conversation_id": conversation['conversation_id'],
-            "questions": q_embs,
-            "sessions": s_embs,
-            "turns": t_embs,
-        }
-        all_emb.append(embform)
-
-    torch.save(all_emb, save_path)
-    
-    return all_emb
+    save_path = cache_path(dataset, retriever)
+    with data_path(dataset).open(encoding="utf-8") as f:
+        conversations = json.load(f)
+    encode = build_encoder(retriever)
+    embeddings = []
+    for conversation in tqdm(conversations, desc=f"Encoding with {retriever}"):
+        sessions = conversation["sessions"]
+        embeddings.append({
+            "conversation_id": conversation["conversation_id"],
+            "questions": encode([item["question"] for item in conversation["qa"]]),
+            "sessions": encode(["\n".join(session) for session in sessions]),
+            "turns": encode([turn for session in sessions for turn in session]),
+        })
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(embeddings, save_path)
+    print(f"Saved embeddings to {save_path}")
+    return embeddings
 
 
-if __name__ == '__main__':
-    emb_rawdata('longmemeval_m', 'contriever')
-    # locomo10, longmemeval_s, LongMTBench+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=DATASETS, default="locomo10")
+    parser.add_argument("--retriever", choices=RETRIEVERS, default="contriever")
+    args = parser.parse_args()
+    emb_rawdata(args.dataset, args.retriever)

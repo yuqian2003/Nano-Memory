@@ -1,0 +1,46 @@
+cff-version: 1.2.0
+message: "If you use Nano-Memory in your research, please cite our COLM 2026 paper."
+title: Nano-Memory
+type: software
+repository-code: "https://github.com/yuqian2003/Nano-Memory"
+authors:
+  - family-names: Wu
+    given-names: Yuqian
+  - family-names: Chen
+    given-names: Wei
+  - family-names: Huang
+    given-names: Zhengjun
+  - family-names: Chen
+    given-names: Junle
+  - family-names: Liu
+    given-names: Qingxiang
+  - family-names: Wang
+    given-names: Kai
+  - family-names: Zhou
+    given-names: Xiaofang
+  - family-names: Liang
+    given-names: Yuxuan
+preferred-citation:
+  type: conference-paper
+  title: "Back to Basics: Let Conversational Agents Remember with Just Retrieval and Generation"
+  authors:
+    - family-names: Wu
+      given-names: Yuqian
+    - family-names: Chen
+      given-names: Wei
+    - family-names: Huang
+      given-names: Zhengjun
+    - family-names: Chen
+      given-names: Junle
+    - family-names: Liu
+      given-names: Qingxiang
+    - family-names: Wang
+      given-names: Kai
+    - family-names: Zhou
+      given-names: Xiaofang
+    - family-names: Liang
+      given-names: Yuxuan
+  conference:
+    name: "The Third Conference on Language Modeling"
+  year: 2026
+  url: "https://openreview.net/forum?id=BFHdlmY3nL"

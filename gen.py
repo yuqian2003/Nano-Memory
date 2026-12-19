@@ -1,15 +1,15 @@
-import os
-import sys
-import json
+"""Prune retrieved sessions, then answer each question using the remaining evidence."""
+
 import argparse
 import asyncio
-import aiohttp
-from tqdm import tqdm
-from async_llm import run_async
-from evaluation.generation.metrics import evaluate_match, evaluate_sim
-script_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.abspath(os.path.join(script_dir, "../")))
+import json
+from itertools import islice
+from pathlib import Path
 
+from async_llm import run_async
+from evaluation.generation.metrics import score_answers
+
+ROOT = Path(__file__).resolve().parent
 
 PROMPT_G = """
 You are an intelligent dialog bot. You will be shown History Dialogs. Please read, memorize, and understand the given Dialogs, then generate one concise, coherent and helpful response for the Question.
@@ -20,41 +20,13 @@ Question Date: {question_date}
 Question: {question}
 """
 
-
-parser = argparse.ArgumentParser(description="long-term conversation evaluation")
-parser.add_argument('--dataset', type=str, required=True)
-parser.add_argument('--retriever', type=str, required=True)
-parser.add_argument("--model_name_or_path", type=str, default="gpt-4o-mini-2024-07-18")
-parser.add_argument('--topk', type=int, required=True)
-parser.add_argument('--method', type=str, required=True)
-
-args = parser.parse_args()
-script_dir = os.path.dirname(os.path.abspath(__file__))
-save_path = os.path.join(script_dir, f'logs/generation_logs/{args.dataset}-{args.retriever}-{args.method}-{args.model_name_or_path}-topk_{args.topk}.jsonl')
-os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-
-retrieved_data = []
-retrieval_path = os.path.join(script_dir, f'logs/retrieval_logs/{args.dataset}-{args.retriever}-{args.method}.jsonl')
-with open(retrieval_path, "r", encoding="utf-8") as f:
-    for line in f.readlines():
-        retrieved_data.append(json.loads(line.strip()))
-data_path = os.path.join(script_dir, f'../data/process_data/{args.dataset}.json')
-in_data = json.load(open(data_path, encoding="utf-8"))
-
-conv2sessions = {}
-for entry in in_data:
-    ids2session = {k:v for k,v in zip(entry['sessions_ids'],entry['sessions'])}
-    conv2sessions[entry['conversation_id']] = ids2session
-
-
 PROMPT_P = """
 You are an intelligent dialog bot. You will be shown a "Fused Historical Event" which contains all the consolidated details relevant to your question.
 
 Filter the information to extract only the parts directly relevant to the Question. Preserve original tokens, do not paraphrase. Remove irrelevant turns, redundant info, and non-essential details.
 
 [Input Information]
-Fused Historical Event: 
+Fused Historical Event:\x20
 {fused_event}
 
 
@@ -63,81 +35,77 @@ Question: {question}
 Answer:
 """
 
-async_prompts = []
 
-for idx, sample in enumerate(tqdm(retrieved_data)):
-    conv_id = sample["conversation_id"]
-    ids2session = conv2sessions[conv_id]
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--retriever", required=True)
+    parser.add_argument("--method", required=True, help="Retrieval log method tag, e.g. argmax")
+    parser.add_argument("--model_name_or_path", default="gpt-4o-mini-2024-07-18")
+    parser.add_argument("--topk", type=int, default=3)
+    parser.add_argument("--limit", type=int, help="Run only the first N questions in a separate file")
+    parser.add_argument("--metrics", choices=["match", "all"], default="match")
+    args = parser.parse_args()
+    if args.topk < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("--topk and --limit must be positive")
+    return args
 
-    retrieved_texts = ""
-    for retrieved_sess in sample['retrieval_results']['ranked_items'][:args.topk]:
-        session = ids2session[retrieved_sess['corpus_id']]
-        retrieved_texts += f"\n### Session Date: {retrieved_sess['timestamp']}\nSession Content:\n{session}\n"
 
-    prompt = PROMPT_P.format(fused_event=retrieved_texts, question=sample["question"], question_date=sample["question_date"])
-    async_prompts.append(prompt)
+def pruning_prompt(sample, sessions, topk):
+    history = ""
+    for item in sample["retrieval_results"]["ranked_items"][:topk]:
+        session = sessions[item["corpus_id"]]
+        history += f"\n### Session Date: {item['timestamp']}\nSession Content:\n{session}\n"
+    return PROMPT_P.format(fused_event=history, question=sample["question"],
+                           question_date=sample["question_date"])
 
-async_responses = asyncio.run(run_async(async_prompts))
-async_prompts = []
 
-for idx, sample in enumerate(tqdm(retrieved_data)):
-    filtered_content = async_responses[idx]
-    prompt = PROMPT_G.format(retrieved_texts=filtered_content, question=sample["question"], question_date=sample["question_date"])
-    async_prompts.append(prompt)
-
-async_responses = asyncio.run(run_async(async_prompts))
-
-results = []
-for sample, response in zip(retrieved_data, async_responses):
-    sample["response"] = response
-    results.append(sample)
-with open(save_path, "w", encoding="utf-8") as f:
-    f.writelines([json.dumps(_, ensure_ascii=False) + "\n" for _ in results])
-
-def get_answer(ans):
-    strip_word_list = [
-        "\nDialogs:",
-        "\n[bot]:",
-        "\nAssistant:",
-        "\nReview:",
-        "\n",
-        "[bot]:",
+async def generate(samples, conversations, args):
+    prompts = [
+        pruning_prompt(item, conversations[item["conversation_id"]], args.topk)
+        for item in samples
     ]
-    cut_word_list = ["\n[human]:", "\nQuestion:", "\nQ:"]
-
-    for strip_word in strip_word_list:
-        if ans is not None:
-            ans = ans.strip(strip_word)
-        else:
-            ans = ""
-        
-    for cut_word in cut_word_list:
-        if cut_word in ans:
-            ans = ans.split(cut_word)[0]
-    return ans
-
-print('Calculating metrics')
-pred_all = []
-for res in results:
-    ans = get_answer(res["response"])
-    pred_all.append(ans)
-
-answer_all = []
-for res in results:
-    answer_all.append(str(res["answer"]))
-
-metrics = evaluate_sim(pred_all, answer_all, truncate_pred=False)
-metrics.update(evaluate_match(pred_all, answer_all, truncate_pred=False))
+    evidence = await run_async(prompts, model=args.model_name_or_path)
+    prompts = [
+        PROMPT_G.format(retrieved_texts=text, question=item["question"],
+                        question_date=item["question_date"])
+        for text, item in zip(evidence, samples)
+    ]
+    answers = await run_async(prompts, model=args.model_name_or_path)
+    return [dict(sample, response=answer) for sample, answer in zip(samples, answers)]
 
 
-print(metrics)
-metrics_dir = os.path.join(os.path.dirname(save_path), "metrics")
-os.makedirs(metrics_dir, exist_ok=True)
-with open(
-    os.path.join(
-        metrics_dir, os.path.basename(save_path).replace("answer", "metrics")
-    ),
-    "w",
-    encoding="utf-8",
-) as f:
-    json.dump(metrics, f)
+def main(args):
+    run = f"{args.dataset}-{args.retriever}-{args.method}"
+    retrieval = ROOT / "logs" / "retrieval_logs" / f"{run}.jsonl"
+    with retrieval.open(encoding="utf-8") as f:
+        samples = [json.loads(line) for line in islice(f, args.limit)]
+    if not samples:
+        raise SystemExit("No questions in the retrieval log.")
+    with (ROOT / "data" / "process_data" / f"{args.dataset}.json").open(encoding="utf-8") as f:
+        conversations = {
+            row["conversation_id"]: dict(zip(row["sessions_ids"], row["sessions"]))
+            for row in json.load(f)
+        }
+
+    model_tag = args.model_name_or_path.replace("/", "_")
+    suffix = f"-limit_{args.limit}" if args.limit else ""
+    filename = f"{run}-{model_tag}-topk_{args.topk}{suffix}.jsonl"
+    output = ROOT / "logs" / "generation_logs" / filename
+    print(f"Pruning and answering {len(samples)} questions with {args.model_name_or_path}.")
+    results = asyncio.run(generate(samples, conversations, args))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as f:
+        for result in results:
+            print(json.dumps(result, ensure_ascii=False), file=f)
+    print(f"Wrote answers to {output}")
+
+    metrics = score_answers(results, include_similarity=args.metrics == "all")
+    print(metrics)
+    metrics_path = output.parent / "metrics" / filename
+    metrics_path.parent.mkdir(exist_ok=True)
+    metrics_path.write_text(json.dumps(metrics) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main(parse_args())

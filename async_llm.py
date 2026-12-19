@@ -1,67 +1,48 @@
+"""Minimal async client for OpenAI-compatible Chat Completions endpoints."""
+
 import asyncio
+import os
+
 import aiohttp
 
 
-async def create_completion(session, prompt, model="gpt-4o-mini-2024-07-18"):
-    API_KEY = 'YOUR_API_KEY'
-    BASE_URL = 'YOUR_API_BASE'
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json",
+async def create_completion(session, prompt, model):
+    url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    payload = {
+        "model": model,
+        "max_tokens": 4000,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": prompt}],
     }
-    retry = 0
-    while retry < 10:
+    for attempt in range(5):
         try:
-            async with session.post(url=f"{BASE_URL}/chat/completions",
-                json={
-                    "model": model,
-                    "max_tokens": 4000,
-                    "temperature": 0,
-                    # "frequency_penalty": 0.05,
-                    # "presence_penalty": 0.0,
-                    # "top_p": 1,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-                headers=headers
-            ) as response:
-                if response.status == 200:
-                    result = await response.json()
-                    print(result['choices'][0]['message']['content'])
-                    print('-----------------------')
-                    return result['choices'][0]['message']['content']
-                else:
-                    error_text = await response.text()
-                    print(f"fail: {response.status}, wrong info: {error_text}")
-                    retry += 1
-                    if retry < 10:
-                        await asyncio.sleep(1)
-                    else:
-                        return f"[API Error: {response.status}]"
-        except Exception as e:
-            retry += 1
-            if retry < 10:
-                await asyncio.sleep(1)
-                print(f"Error: {e}, 重试 {retry}/10", flush=True)
-            else:
-                print(f"Error after 10 retries: {e}", flush=True)
-                return f"[Exception: {str(e)}]"
+            async with session.post(f"{url}/chat/completions", json=payload) as response:
+                if response.status == 429 or response.status >= 500:
+                    if attempt < 4:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+                response.raise_for_status()
+                result = await response.json()
+                content = result["choices"][0]["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("The model returned an empty response.")
+                return content
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+            if attempt == 4:
+                raise
+            await asyncio.sleep(2 ** attempt)
 
-async def run_async(prompts, model="gpt-4o-mini-2024-07-18", max_concurrent=2000):
 
+async def run_async(prompts, model="gpt-4o-mini-2024-07-18", max_concurrent=8):
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise SystemExit("Set OPENAI_API_KEY before running generation or judging.")
     semaphore = asyncio.Semaphore(max_concurrent)
-    
-    async def create_completion_with_limit(session, prompt, model):
+
+    async def run_one(prompt):
         async with semaphore:
             return await create_completion(session, prompt, model)
-    
-    async with aiohttp.ClientSession() as session:
-        tasks = [create_completion_with_limit(session, prompt, model) for prompt in prompts]
-        responses = await asyncio.gather(*tasks)
-    
-    return responses
 
-if __name__ == "__main__":
-    prompts = ['who are you?', 'what you like?']
-    responses = asyncio.run(run_async(prompts))
-    print('--------')
-    print(responses)
+    headers = {"Authorization": f"Bearer {api_key}"}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        return await asyncio.gather(*(run_one(prompt) for prompt in prompts))
